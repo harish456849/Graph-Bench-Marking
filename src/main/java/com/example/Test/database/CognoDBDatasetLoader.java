@@ -2,7 +2,6 @@ package com.example.Test.database;
 
 import org.neo4j.driver.Driver;
 import org.neo4j.driver.Session;
-import org.neo4j.driver.TransactionContext;
 import org.springframework.stereotype.Component;
 
 import java.io.BufferedReader;
@@ -13,6 +12,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 @Component
 public class CognoDBDatasetLoader {
@@ -20,15 +20,23 @@ public class CognoDBDatasetLoader {
     private static final String DATASET_FILE =
             "data/processed/pokec_300k.csv";
 
-    private static final int MAX_RELATIONSHIPS = 300000;
-    private static final int BATCH_SIZE = 1000;
+    private static final int MAX_RELATIONSHIPS = 300_000;
+
+    /*
+     * Larger batches reduce the number of network round trips.
+     */
+    private static final int BATCH_SIZE = 5_000;
 
     private final Driver driver;
 
     public CognoDBDatasetLoader(Driver driver) {
         this.driver = driver;
     }
-    
+
+    // ---------------------------------------------------------
+    // CLEAR DATABASE
+    // ---------------------------------------------------------
+
     public void clearDatabase() {
 
         try (Session session = driver.session()) {
@@ -46,20 +54,45 @@ public class CognoDBDatasetLoader {
 
         System.out.println("CognoDB database cleared.");
     }
+
+    // ---------------------------------------------------------
+    // CREATE CONSTRAINT
+    // ---------------------------------------------------------
+
+    private void createUserConstraint() {
+
+        try (Session session = driver.session()) {
+
+            session.run("""
+                    CREATE CONSTRAINT user_id_unique IF NOT EXISTS
+                    FOR (u:User)
+                    REQUIRE u.id IS UNIQUE
+                    """).consume();
+        }
+
+        System.out.println("User ID uniqueness constraint verified.");
+    }
+
+    // ---------------------------------------------------------
+    // VERIFY DATASET
+    // ---------------------------------------------------------
+
     public void verifyDataset() {
 
         try (Session session = driver.session()) {
 
-            var result = session.run("""
+            var nodeResult = session.run("""
                     MATCH (n:User)
                     RETURN count(n) AS nodes
                     """);
 
-            var record = result.single();
+            var nodeRecord = nodeResult.single();
+
+            long nodes =
+                    nodeRecord.get("nodes").asLong();
 
             System.out.println(
-                    "Nodes in CognoDB: "
-                            + record.get("nodes").asLong()
+                    "Nodes in CognoDB: " + nodes
             );
 
             var relationshipResult = session.run("""
@@ -67,20 +100,41 @@ public class CognoDBDatasetLoader {
                     RETURN count(r) AS relationships
                     """);
 
-            var relationshipRecord = relationshipResult.single();
+            var relationshipRecord =
+                    relationshipResult.single();
+
+            long relationships =
+                    relationshipRecord
+                            .get("relationships")
+                            .asLong();
 
             System.out.println(
                     "Relationships in CognoDB: "
-                            + relationshipRecord
-                            .get("relationships")
-                            .asLong()
+                            + relationships
             );
         }
     }
 
+    // ---------------------------------------------------------
+    // LOAD DATASET
+    // ---------------------------------------------------------
+
     public void loadDataset() throws IOException {
 
         Path path = Paths.get(DATASET_FILE);
+
+        if (!Files.exists(path)) {
+            throw new IOException(
+                    "Dataset file not found: "
+                            + path.toAbsolutePath()
+            );
+        }
+
+        /*
+         * Create the uniqueness constraint before loading.
+         * This makes MERGE on User.id much safer and faster.
+         */
+        createUserConstraint();
 
         long startTime = System.nanoTime();
 
@@ -89,21 +143,41 @@ public class CognoDBDatasetLoader {
         List<RelationshipRecord> batch =
                 new ArrayList<>(BATCH_SIZE);
 
+        /*
+         * IMPORTANT:
+         * One Session is reused for the complete load.
+         */
         try (
                 BufferedReader reader =
                         Files.newBufferedReader(
                                 path,
                                 StandardCharsets.UTF_8
-                        )
+                        );
+
+                Session session = driver.session()
         ) {
 
             // Skip CSV header
-            reader.readLine();
+            String header = reader.readLine();
+
+            if (header == null) {
+                throw new IOException(
+                        "Dataset file is empty."
+                );
+            }
 
             String line;
 
-            while ((line = reader.readLine()) != null
-                    && relationshipCount < MAX_RELATIONSHIPS) {
+            while (
+                    (line = reader.readLine()) != null
+                            && relationshipCount < MAX_RELATIONSHIPS
+            ) {
+
+                line = line.trim();
+
+                if (line.isEmpty()) {
+                    continue;
+                }
 
                 String[] parts = line.split(",");
 
@@ -111,48 +185,71 @@ public class CognoDBDatasetLoader {
                     continue;
                 }
 
-                long source = Long.parseLong(parts[0]);
-                long target = Long.parseLong(parts[1]);
+                long source =
+                        Long.parseLong(parts[0].trim());
+
+                long target =
+                        Long.parseLong(parts[1].trim());
 
                 batch.add(
-                        new RelationshipRecord(source, target)
+                        new RelationshipRecord(
+                                source,
+                                target
+                        )
                 );
 
-                if (batch.size() == BATCH_SIZE) {
+                if (batch.size() >= BATCH_SIZE) {
 
-                    insertBatch(batch);
+                    insertBatch(session, batch);
 
                     relationshipCount += batch.size();
 
                     batch.clear();
+
+                    printProgress(
+                            relationshipCount
+                    );
                 }
             }
 
-            // Insert remaining records
+            /*
+             * Insert remaining relationships.
+             */
             if (!batch.isEmpty()) {
 
-                insertBatch(batch);
+                insertBatch(session, batch);
 
                 relationshipCount += batch.size();
 
                 batch.clear();
+
+                printProgress(
+                        relationshipCount
+                );
             }
         }
 
         long endTime = System.nanoTime();
 
         double elapsedSeconds =
-                (endTime - startTime) / 1_000_000_000.0;
+                (endTime - startTime)
+                        / 1_000_000_000.0;
 
         double relationshipsPerSecond =
-                relationshipCount / elapsedSeconds;
+                elapsedSeconds > 0
+                        ? relationshipCount
+                        / elapsedSeconds
+                        : 0;
 
+        System.out.println();
         System.out.println(
-                "=============================="
+                "======================================"
         );
-
         System.out.println(
                 "CognoDB Dataset Loading Complete"
+        );
+        System.out.println(
+                "======================================"
         );
 
         System.out.println(
@@ -172,59 +269,82 @@ public class CognoDBDatasetLoader {
         );
 
         System.out.println(
-                "=============================="
+                "======================================"
         );
     }
 
+    // ---------------------------------------------------------
+    // INSERT ONE BATCH
+    // ---------------------------------------------------------
+
     private void insertBatch(
+            Session session,
             List<RelationshipRecord> batch
     ) {
 
-        try (Session session = driver.session()) {
+        List<Map<String, Long>> rows =
+                batch.stream()
+                        .map(record ->
+                                Map.of(
+                                        "source",
+                                        record.source(),
 
-            session.executeWrite(
-                    transaction -> {
-
-                        String query = """
-                                UNWIND $rows AS row
-
-                                MERGE (source:User {
-                                    id: row.source
-                                })
-
-                                MERGE (target:User {
-                                    id: row.target
-                                })
-
-                                MERGE (
-                                    source
-                                )-[:FOLLOWS]->(
-                                    target
+                                        "target",
+                                        record.target()
                                 )
-                                """;
+                        )
+                        .toList();
 
-                        transaction.run(
-                                query,
-                                java.util.Map.of(
-                                        "rows",
-                                        batch.stream()
-                                                .map(record ->
-                                                        java.util.Map.of(
-                                                                "source",
-                                                                record.source(),
-                                                                "target",
-                                                                record.target()
-                                                        )
-                                                )
-                                                .toList()
-                                )
-                        ).consume();
-                        
-                        return null;
-                    }
-            );
-        }
+        session.executeWrite(transaction -> {
+
+            transaction.run(
+                    """
+                    UNWIND $rows AS row
+
+                    MERGE (source:User {
+                        id: row.source
+                    })
+
+                    MERGE (target:User {
+                        id: row.target
+                    })
+
+                    MERGE (
+                        source
+                    )-[:FOLLOWS]->(
+                        target
+                    )
+                    """,
+                    Map.of("rows", rows)
+            ).consume();
+
+            return null;
+        });
     }
+
+    // ---------------------------------------------------------
+    // PROGRESS
+    // ---------------------------------------------------------
+
+    private void printProgress(
+            long relationshipCount
+    ) {
+
+        double percentage =
+                (relationshipCount * 100.0)
+                        / MAX_RELATIONSHIPS;
+
+        System.out.printf(
+                "Loaded %,d / %,d relationships (%.2f%%)%n",
+                relationshipCount,
+                MAX_RELATIONSHIPS,
+                percentage
+        );
+    }
+
+    // ---------------------------------------------------------
+    // RECORD
+    // ---------------------------------------------------------
 
     private record RelationshipRecord(
             long source,
