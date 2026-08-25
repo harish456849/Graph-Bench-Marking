@@ -19,6 +19,8 @@ public class PokecDatasetPreparator {
             "data/processed/pokec_300k.csv";
 
     private static final int TARGET_RELATIONSHIPS = 300_000;
+    
+    
 
     Set<String> nodes = new HashSet<>();
     Set<String> relationships = new HashSet<>();

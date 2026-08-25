@@ -13,6 +13,22 @@ public class CognoDBController {
     public CognoDBController(CognoDBDatasetLoader loader) {
         this.loader = loader;
     }
+    @GetMapping("/clear")
+    public String clearDatabase() {
+
+        try {
+
+            loader.clearDatabase();
+
+            return "CognoDB cleared successfully";
+
+        } catch (Exception e) {
+
+            e.printStackTrace();
+
+            return "Clear failed: " + e.getMessage();
+        }
+    }
     @GetMapping("/verify")
     public String verifyDataset() {
 

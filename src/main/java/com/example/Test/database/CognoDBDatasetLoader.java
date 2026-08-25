@@ -20,13 +20,31 @@ public class CognoDBDatasetLoader {
     private static final String DATASET_FILE =
             "data/processed/pokec_300k.csv";
 
-    private static final int MAX_RELATIONSHIPS = 1000;
+    private static final int MAX_RELATIONSHIPS = 300000;
     private static final int BATCH_SIZE = 1000;
 
     private final Driver driver;
 
     public CognoDBDatasetLoader(Driver driver) {
         this.driver = driver;
+    }
+    
+    public void clearDatabase() {
+
+        try (Session session = driver.session()) {
+
+            session.executeWrite(transaction -> {
+
+                transaction.run("""
+                        MATCH (n)
+                        DETACH DELETE n
+                        """).consume();
+
+                return null;
+            });
+        }
+
+        System.out.println("CognoDB database cleared.");
     }
     public void verifyDataset() {
 
